@@ -3865,17 +3865,17 @@ class VoiceSettingsModal(ctk.CTkToplevel):
         wrap.pack(fill="both", expand=True)
 
         if sys.platform == "darwin":
-            info_mac = ctk.CTkFrame(wrap, corner_radius=8, fg_color="#1e293b", border_width=1, border_color="#475569")
+            info_mac = ctk.CTkFrame(wrap, corner_radius=8, fg_color="#1e293b", border_width=1, border_color="#38bdf8")
             info_mac.pack(fill="x", pady=(0, 10))
             ctk.CTkLabel(
                 info_mac,
                 text=(
-                    "ℹ Voice input is currently Windows-only. macOS support is being researched."
+                    "ℹ macOS voice input uses CoreAudio + whisper.cpp. Grant Microphone permission when prompted."
                     if self.is_en
-                    else "ℹ Голосовой ввод пока доступен только на Windows (изучаем поддержку для macOS)."
+                    else "ℹ Голосовой ввод на macOS работает через CoreAudio + whisper.cpp. При первом запуске разрешите доступ к микрофону."
                 ),
                 font=ctk.CTkFont(size=11, weight="bold"),
-                text_color="#fbbf24",
+                text_color="#38bdf8",
                 anchor="w",
                 wraplength=490,
                 justify="left",
@@ -4042,19 +4042,6 @@ class VoiceSettingsModal(ctk.CTkToplevel):
 
         self._refresh_devices(initial_dev_id=cfg.get("voice_device_id", -1))
         self._refresh_install_status()
-        if sys.platform == "darwin":
-            for _w in (self._enable_sw, self._auto_send_chk, self._test_btn, self._dl_btn):
-                try:
-                    _w.configure(state="disabled")
-                except Exception:
-                    pass
-            try:
-                self._test_lbl.configure(
-                    text=("Windows-only for now (macOS under study)" if self.is_en else "Пока только для Windows (поддержка macOS изучается)"),
-                    text_color="#94a3b8",
-                )
-            except Exception:
-                pass
 
     def _on_close(self):
         if self._downloading:

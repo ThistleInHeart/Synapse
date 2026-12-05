@@ -1,21 +1,21 @@
 # -*- coding: utf-8 -*-
 """
-Synapse Local Voice Input Manager (Windows WinMM capture + whisper.cpp offline STT).
+Synapse Local Voice Input Manager (Windows WinMM / macOS CoreAudio + whisper.cpp offline STT).
 
 Zero extra Python audio dependencies required:
-  - Microphone enumeration & 16 kHz PCM capture use Windows `winmm.dll` via `ctypes`.
-  - Speech-to-text uses an optional user-downloaded `whisper.cpp` Windows x64 binary
-    (`whisper-cli.exe`) + quantized GGML model (`ggml-base-q5_1.bin` or `ggml-small-q5_1.bin`)
-    stored in `<SynapseDir>/voice/` so the base Synapse distribution stays lightweight.
+  - Microphone enumeration & 16 kHz PCM capture use Windows `winmm.dll` or macOS
+    `CoreAudio` / `AudioToolbox` (`AudioQueue`) via `ctypes`.
+  - Speech-to-text uses `whisper.cpp` (`whisper-cli` / `whisper-cli.exe`) + quantized
+    GGML model (`ggml-base-q5_1.bin` or `ggml-small-q5_1.bin`) stored in `<SynapseDir>/voice/`.
 """
 
 import ctypes
-from ctypes import wintypes
 import io
 import json
 import math
 import os
 import re
+import shutil
 import ssl
 import struct
 import subprocess
@@ -28,6 +28,17 @@ import wave
 import zipfile
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+try:
+    from ctypes import wintypes
+except Exception:
+    class _WinTypesShim:
+        WORD = ctypes.c_uint16
+        DWORD = ctypes.c_uint32
+        UINT = ctypes.c_uint
+        HANDLE = ctypes.c_void_p
+        WCHAR = ctypes.c_wchar
+    wintypes = _WinTypesShim  # type: ignore
+
 
 def get_bridge_base_dir() -> str:
     if getattr(sys, "frozen", False):
@@ -35,11 +46,51 @@ def get_bridge_base_dir() -> str:
     return os.path.dirname(os.path.abspath(__file__))
 
 
+def _macos_app_root_from_base(base_dir: str) -> str:
+    norm_base = base_dir.replace("\\", "/")
+    marker = ".app/Contents/MacOS"
+    if marker in norm_base:
+        return norm_base[: norm_base.index(marker) + 4]
+    return ""
+
+
 def get_voice_dir(create: bool = False) -> str:
-    p = os.path.join(get_bridge_base_dir(), "voice")
+    base = get_bridge_base_dir()
+    p = os.path.join(base, "voice")
+    if sys.platform == "darwin":
+        app_root = _macos_app_root_from_base(base)
+        if app_root:
+            parent_dir = os.path.dirname(app_root)
+            shared_p = os.path.join(parent_dir, "voice")
+            if os.path.isdir(shared_p) or os.access(parent_dir, os.W_OK):
+                p = shared_p
+            else:
+                p = os.path.join(os.path.expanduser("~"), "Library", "Application Support", "Synapse", "voice")
+        elif not os.access(base, os.W_OK):
+            p = os.path.join(os.path.expanduser("~"), "Library", "Application Support", "Synapse", "voice")
     if create:
         os.makedirs(p, exist_ok=True)
     return p
+
+
+def _iter_voice_roots() -> List[str]:
+    roots: List[str] = [get_voice_dir(create=False)]
+    base = get_bridge_base_dir()
+    roots.append(os.path.join(base, "voice"))
+    if sys.platform == "darwin":
+        app_root = _macos_app_root_from_base(base)
+        if app_root:
+            roots.append(os.path.join(app_root, "Contents", "Resources", "voice"))
+            roots.append(os.path.join(os.path.dirname(app_root), "voice"))
+        roots.append(os.path.join(os.path.expanduser("~"), "Library", "Application Support", "Synapse", "voice"))
+    seen = set()
+    out: List[str] = []
+    for r in roots:
+        norm = os.path.normpath(r)
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(r)
+    return out
 
 
 def get_voice_bin_dir(create: bool = False) -> str:
@@ -97,7 +148,40 @@ def _make_ssl_context() -> ssl.SSLContext:
         return ssl.create_default_context()
 
 
+def _ensure_executable_bit(path: str) -> None:
+    """Ensures +x permission bits on Unix binaries if stripped by archive extraction."""
+    if sys.platform == "win32" or not path or not os.path.isfile(path):
+        return
+    try:
+        if not os.access(path, os.X_OK):
+            os.chmod(path, os.stat(path).st_mode | 0o111)
+    except Exception:
+        pass
+
+
 def find_whisper_cli_path() -> Optional[str]:
+    if sys.platform == "darwin":
+        search_dirs = [os.path.join(r, "bin") for r in _iter_voice_roots()]
+        search_dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"])
+
+        seen_dirs = set()
+        for d in search_dirs:
+            if not d or d in seen_dirs:
+                continue
+            seen_dirs.add(d)
+            for exe_name in ("whisper-cli", "whisper-cpp", "whisper", "main", "whisper-cli.exe", "main.exe"):
+                candidate = os.path.join(d, exe_name)
+                if os.path.isfile(candidate):
+                    _ensure_executable_bit(candidate)
+                    return candidate
+
+        for tool_name in ("whisper-cli", "whisper-cpp"):
+            found = shutil.which(tool_name)
+            if found and os.path.isfile(found):
+                _ensure_executable_bit(found)
+                return found
+        return None
+
     bin_dir = get_voice_bin_dir(create=False)
     for exe_name in ("whisper-cli.exe", "main.exe"):
         candidate = os.path.join(bin_dir, exe_name)
@@ -114,16 +198,18 @@ def get_model_spec(model_key: str) -> Dict[str, Any]:
 
 
 def find_model_path(model_key: str = "accurate") -> Optional[str]:
-    mdir = get_voice_models_dir(create=False)
     spec = get_model_spec(model_key)
-    preferred = os.path.join(mdir, spec["filename"])
-    if os.path.isfile(preferred) and os.path.getsize(preferred) > 5 * 1024 * 1024:
-        return preferred
+    model_dirs = [os.path.join(r, "models") for r in _iter_voice_roots()]
+    for mdir in model_dirs:
+        preferred = os.path.join(mdir, spec["filename"])
+        if os.path.isfile(preferred) and os.path.getsize(preferred) > 5 * 1024 * 1024:
+            return preferred
     # Fallback to other valid model if user downloaded the alternative profile
-    for other_key, other_spec in VOICE_MODELS.items():
-        alt = os.path.join(mdir, other_spec["filename"])
-        if os.path.isfile(alt) and os.path.getsize(alt) > 5 * 1024 * 1024:
-            return alt
+    for mdir in model_dirs:
+        for other_spec in VOICE_MODELS.values():
+            alt = os.path.join(mdir, other_spec["filename"])
+            if os.path.isfile(alt) and os.path.getsize(alt) > 5 * 1024 * 1024:
+                return alt
     return None
 
 
@@ -190,6 +276,9 @@ class _WAVEINCAPSW(ctypes.Structure):
 def list_input_devices(is_en: bool = False) -> List[Dict[str, Any]]:
     default_lbl = "System Default Microphone" if is_en else "По умолчанию (Системный микрофон)"
     devices: List[Dict[str, Any]] = [{"id": -1, "name": default_lbl}]
+    if sys.platform == "darwin":
+        devices.extend(_list_macos_input_devices())
+        return devices
     if sys.platform != "win32":
         return devices
     try:
@@ -471,12 +560,421 @@ class WinMMRecorder:
                 pass
 
 
+# =====================================================================
+# MACOS COREAUDIO & AUDIOTOOLBOX CAPTURE (CTYPES, 0 THIRD-PARTY PACKAGES)
+# =====================================================================
+
+def _fourcc(code: str) -> int:
+    b = code.encode("ascii")
+    return (b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]
+
+
+_K_AUDIO_OBJECT_SYSTEM_OBJECT = 1
+_K_AUDIO_HW_PROP_DEVICES = _fourcc("dev#")
+_K_AUDIO_OBJ_PROP_SCOPE_GLOBAL = _fourcc("glob")
+_K_AUDIO_OBJ_PROP_SCOPE_INPUT = _fourcc("inpt")
+_K_AUDIO_OBJ_PROP_NAME = _fourcc("lnam")
+_K_AUDIO_DEV_PROP_STREAMS = _fourcc("stm#")
+_K_AUDIO_DEV_PROP_UID = _fourcc("uid ")
+_K_AUDIO_FORMAT_LPCM = _fourcc("lpcm")
+_K_LPCM_FLAG_IS_SIGNED_INT = 1 << 2
+_K_LPCM_FLAG_IS_PACKED = 1 << 3
+_K_AQ_PROP_CURRENT_DEVICE = _fourcc("aqcd")
+_K_CF_STRING_ENCODING_UTF8 = 0x08000100
+
+
+class _AudioObjectPropertyAddress(ctypes.Structure):
+    _fields_ = [
+        ("mSelector", ctypes.c_uint32),
+        ("mScope", ctypes.c_uint32),
+        ("mElement", ctypes.c_uint32),
+    ]
+
+
+class _AudioStreamBasicDescription(ctypes.Structure):
+    _fields_ = [
+        ("mSampleRate", ctypes.c_double),
+        ("mFormatID", ctypes.c_uint32),
+        ("mFormatFlags", ctypes.c_uint32),
+        ("mBytesPerPacket", ctypes.c_uint32),
+        ("mFramesPerPacket", ctypes.c_uint32),
+        ("mBytesPerFrame", ctypes.c_uint32),
+        ("mChannelsPerFrame", ctypes.c_uint32),
+        ("mBitsPerChannel", ctypes.c_uint32),
+        ("mReserved", ctypes.c_uint32),
+    ]
+
+
+class _AudioQueueBuffer(ctypes.Structure):
+    _fields_ = [
+        ("mAudioDataBytesCapacity", ctypes.c_uint32),
+        ("mAudioData", ctypes.c_void_p),
+        ("mAudioDataByteSize", ctypes.c_uint32),
+        ("mUserData", ctypes.c_void_p),
+        ("mPacketDescriptionCapacity", ctypes.c_uint32),
+        ("mPacketDescriptions", ctypes.c_void_p),
+        ("mPacketDescriptionCount", ctypes.c_uint32),
+    ]
+
+
+_AUDIOQUEUE_INPUT_CB = ctypes.CFUNCTYPE(
+    None,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.POINTER(_AudioQueueBuffer),
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    ctypes.c_void_p,
+)
+
+_MACOS_AUDIO_FRAMEWORKS: Optional[Tuple[Any, Any, Any]] = None
+
+
+def _load_macos_audio_frameworks():
+    global _MACOS_AUDIO_FRAMEWORKS
+    if _MACOS_AUDIO_FRAMEWORKS is not None:
+        return _MACOS_AUDIO_FRAMEWORKS
+    ca = ctypes.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+    at = ctypes.CDLL("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox")
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+
+    ca.AudioObjectGetPropertyDataSize.argtypes = [
+        ctypes.c_uint32,
+        ctypes.POINTER(_AudioObjectPropertyAddress),
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    ca.AudioObjectGetPropertyDataSize.restype = ctypes.c_int32
+
+    ca.AudioObjectGetPropertyData.argtypes = [
+        ctypes.c_uint32,
+        ctypes.POINTER(_AudioObjectPropertyAddress),
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_void_p,
+    ]
+    ca.AudioObjectGetPropertyData.restype = ctypes.c_int32
+
+    cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+    cf.CFStringGetCString.restype = ctypes.c_bool
+    cf.CFRelease.argtypes = [ctypes.c_void_p]
+    cf.CFRelease.restype = None
+
+    at.AudioQueueNewInput.argtypes = [
+        ctypes.POINTER(_AudioStreamBasicDescription),
+        _AUDIOQUEUE_INPUT_CB,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    at.AudioQueueNewInput.restype = ctypes.c_int32
+
+    at.AudioQueueAllocateBuffer.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.POINTER(_AudioQueueBuffer)),
+    ]
+    at.AudioQueueAllocateBuffer.restype = ctypes.c_int32
+
+    at.AudioQueueEnqueueBuffer.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_AudioQueueBuffer),
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    at.AudioQueueEnqueueBuffer.restype = ctypes.c_int32
+
+    at.AudioQueueStart.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    at.AudioQueueStart.restype = ctypes.c_int32
+
+    at.AudioQueueStop.argtypes = [ctypes.c_void_p, ctypes.c_bool]
+    at.AudioQueueStop.restype = ctypes.c_int32
+
+    at.AudioQueueDispose.argtypes = [ctypes.c_void_p, ctypes.c_bool]
+    at.AudioQueueDispose.restype = ctypes.c_int32
+
+    at.AudioQueueSetProperty.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32]
+    at.AudioQueueSetProperty.restype = ctypes.c_int32
+
+    _MACOS_AUDIO_FRAMEWORKS = (ca, at, cf)
+    return _MACOS_AUDIO_FRAMEWORKS
+
+
+def _cfstring_to_str(cf: Any, cf_ref: ctypes.c_void_p) -> str:
+    if not cf_ref or not getattr(cf_ref, "value", None):
+        return ""
+    try:
+        buf = ctypes.create_string_buffer(512)
+        if cf.CFStringGetCString(cf_ref, buf, len(buf), _K_CF_STRING_ENCODING_UTF8):
+            return buf.value.decode("utf-8", errors="replace").strip()
+    finally:
+        try:
+            cf.CFRelease(cf_ref)
+        except Exception:
+            pass
+    return ""
+
+
+def _list_macos_input_devices() -> List[Dict[str, Any]]:
+    devices: List[Dict[str, Any]] = []
+    try:
+        ca, _, cf = _load_macos_audio_frameworks()
+        addr_devs = _AudioObjectPropertyAddress(_K_AUDIO_HW_PROP_DEVICES, _K_AUDIO_OBJ_PROP_SCOPE_GLOBAL, 0)
+        sz = ctypes.c_uint32(0)
+        if ca.AudioObjectGetPropertyDataSize(_K_AUDIO_OBJECT_SYSTEM_OBJECT, ctypes.byref(addr_devs), 0, None, ctypes.byref(sz)) != 0:
+            return devices
+        n_devs = sz.value // ctypes.sizeof(ctypes.c_uint32)
+        if n_devs <= 0:
+            return devices
+        dev_arr = (ctypes.c_uint32 * n_devs)()
+        if ca.AudioObjectGetPropertyData(_K_AUDIO_OBJECT_SYSTEM_OBJECT, ctypes.byref(addr_devs), 0, None, ctypes.byref(sz), dev_arr) != 0:
+            return devices
+
+        addr_streams = _AudioObjectPropertyAddress(_K_AUDIO_DEV_PROP_STREAMS, _K_AUDIO_OBJ_PROP_SCOPE_INPUT, 0)
+        addr_name = _AudioObjectPropertyAddress(_K_AUDIO_OBJ_PROP_NAME, _K_AUDIO_OBJ_PROP_SCOPE_GLOBAL, 0)
+        for idx in range(n_devs):
+            dev_id = int(dev_arr[idx])
+            st_sz = ctypes.c_uint32(0)
+            rc_st = ca.AudioObjectGetPropertyDataSize(dev_id, ctypes.byref(addr_streams), 0, None, ctypes.byref(st_sz))
+            if rc_st != 0 or st_sz.value == 0:
+                continue
+            cf_name = ctypes.c_void_p()
+            nm_sz = ctypes.c_uint32(ctypes.sizeof(ctypes.c_void_p))
+            rc_nm = ca.AudioObjectGetPropertyData(dev_id, ctypes.byref(addr_name), 0, None, ctypes.byref(nm_sz), ctypes.byref(cf_name))
+            name_str = _cfstring_to_str(cf, cf_name) if rc_nm == 0 else ""
+            devices.append({"id": dev_id, "name": name_str or f"Microphone #{idx + 1}"})
+    except Exception:
+        pass
+    return devices
+
+
+class CoreAudioQueueRecorder:
+    """Thread-safe 16kHz mono PCM recorder backed by macOS AudioToolbox AudioQueue."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._data_lock = threading.Lock()
+        self._recording = False
+        self._stopping = False
+        self._stop_req = threading.Event()
+        self._done_ev = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._chunks: List[bytes] = []
+        self._cb_ref: Any = None
+        self.last_level: float = 0.0
+        self.peak_level: float = 0.0
+        self.error: str = ""
+
+    @property
+    def is_recording(self) -> bool:
+        with self._lock:
+            return self._recording
+
+    def start(
+        self,
+        device_id: int = -1,
+        max_secs: float = _MAX_RECORD_SECS,
+        on_level: Optional[Callable[[float], None]] = None,
+        on_auto_stop: Optional[Callable[[bytes], None]] = None,
+    ) -> Tuple[bool, str]:
+        if sys.platform != "darwin":
+            return False, "AudioQueue capture is only supported on macOS."
+        with self._lock:
+            if self._recording:
+                return False, "Already recording"
+            with self._data_lock:
+                self._chunks = []
+            self.last_level = 0.0
+            self.peak_level = 0.0
+            self.error = ""
+            self._stopping = False
+            self._stop_req.clear()
+            self._done_ev.clear()
+            self._recording = True
+            self._thread = threading.Thread(
+                target=self._record_worker,
+                args=(int(device_id), float(max_secs), on_level, on_auto_stop),
+                daemon=True,
+                name="Synapse-CoreAudioRecorder",
+            )
+            self._thread.start()
+        return True, ""
+
+    def stop(self, timeout: float = 3.0) -> bytes:
+        with self._lock:
+            if not self._recording and self._done_ev.is_set():
+                with self._data_lock:
+                    pcm = b"".join(self._chunks)
+                return _pcm_to_wav_bytes(pcm) if pcm else b""
+            self._stop_req.set()
+            thr = self._thread
+        if thr is not None and thr.is_alive():
+            self._done_ev.wait(timeout=timeout)
+        with self._lock:
+            self._recording = False
+            with self._data_lock:
+                pcm = b"".join(self._chunks)
+            return _pcm_to_wav_bytes(pcm) if pcm else b""
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._stop_req.set()
+            self._recording = False
+
+    def _record_worker(
+        self,
+        device_id: int,
+        max_secs: float,
+        on_level: Optional[Callable[[float], None]],
+        on_auto_stop: Optional[Callable[[bytes], None]],
+    ) -> None:
+        ca = at = cf = None
+        aq = ctypes.c_void_p()
+        allocated_bufs: List[Any] = []
+        timed_out = False
+        created = False
+
+        try:
+            ca, at, cf = _load_macos_audio_frameworks()
+            asbd = _AudioStreamBasicDescription()
+            asbd.mSampleRate = float(_SAMPLE_RATE)
+            asbd.mFormatID = _K_AUDIO_FORMAT_LPCM
+            asbd.mFormatFlags = _K_LPCM_FLAG_IS_SIGNED_INT | _K_LPCM_FLAG_IS_PACKED
+            asbd.mFramesPerPacket = 1
+            asbd.mChannelsPerFrame = _CHANNELS
+            asbd.mBitsPerChannel = _BITS_PER_SAMPLE
+            asbd.mBytesPerFrame = (_CHANNELS * _BITS_PER_SAMPLE) // 8
+            asbd.mBytesPerPacket = asbd.mBytesPerFrame
+            asbd.mReserved = 0
+
+            def _aq_callback(in_user_data, in_aq, in_buf, in_start_time, in_num_pkts, in_pkt_descs):
+                try:
+                    if not in_buf:
+                        return
+                    n_bytes = int(in_buf.contents.mAudioDataByteSize)
+                    data_ptr = in_buf.contents.mAudioData
+                    if n_bytes > 0 and data_ptr:
+                        chunk = ctypes.string_at(data_ptr, n_bytes)
+                        lvl = _compute_rms_level(chunk)
+                        with self._data_lock:
+                            self._chunks.append(chunk)
+                            self.last_level = lvl
+                            if lvl > self.peak_level:
+                                self.peak_level = lvl
+                        if on_level is not None:
+                            try:
+                                on_level(lvl)
+                            except Exception:
+                                pass
+                    if not self._stop_req.is_set() and not self._stopping:
+                        at.AudioQueueEnqueueBuffer(in_aq, in_buf, 0, None)
+                except Exception:
+                    pass
+
+            self._cb_ref = _AUDIOQUEUE_INPUT_CB(_aq_callback)
+            rc_new = at.AudioQueueNewInput(
+                ctypes.byref(asbd),
+                self._cb_ref,
+                None,
+                None,
+                None,
+                0,
+                ctypes.byref(aq),
+            )
+            if rc_new != 0 or not aq.value:
+                raise RuntimeError(f"AudioQueueNewInput failed (OSStatus={rc_new})")
+            created = True
+
+            if device_id > 0:
+                try:
+                    addr_uid = _AudioObjectPropertyAddress(_K_AUDIO_DEV_PROP_UID, _K_AUDIO_OBJ_PROP_SCOPE_GLOBAL, 0)
+                    uid_cf = ctypes.c_void_p()
+                    uid_sz = ctypes.c_uint32(ctypes.sizeof(ctypes.c_void_p))
+                    rc_uid = ca.AudioObjectGetPropertyData(
+                        ctypes.c_uint32(device_id),
+                        ctypes.byref(addr_uid),
+                        0,
+                        None,
+                        ctypes.byref(uid_sz),
+                        ctypes.byref(uid_cf),
+                    )
+                    if rc_uid == 0 and uid_cf.value:
+                        try:
+                            at.AudioQueueSetProperty(
+                                aq,
+                                _K_AQ_PROP_CURRENT_DEVICE,
+                                ctypes.byref(uid_cf),
+                                ctypes.c_uint32(ctypes.sizeof(ctypes.c_void_p)),
+                            )
+                        finally:
+                            cf.CFRelease(uid_cf)
+                except Exception:
+                    pass
+
+            for _ in range(_NUM_BUFFERS):
+                buf_ptr = ctypes.POINTER(_AudioQueueBuffer)()
+                rc_alloc = at.AudioQueueAllocateBuffer(aq, ctypes.c_uint32(_BUFFER_BYTES), ctypes.byref(buf_ptr))
+                if rc_alloc != 0 or not buf_ptr:
+                    raise RuntimeError(f"AudioQueueAllocateBuffer failed (OSStatus={rc_alloc})")
+                allocated_bufs.append(buf_ptr)
+                rc_enq = at.AudioQueueEnqueueBuffer(aq, buf_ptr, 0, None)
+                if rc_enq != 0:
+                    raise RuntimeError(f"AudioQueueEnqueueBuffer failed (OSStatus={rc_enq})")
+
+            rc_start = at.AudioQueueStart(aq, None)
+            if rc_start != 0:
+                raise RuntimeError(f"AudioQueueStart failed (OSStatus={rc_start}; check Microphone permission)")
+
+            t_start = time.time()
+            while not self._stop_req.is_set():
+                if max_secs > 0 and (time.time() - t_start) >= max_secs:
+                    timed_out = True
+                    break
+                self._stop_req.wait(timeout=0.1)
+
+            self._stopping = True
+            at.AudioQueueStop(aq, True)
+        except Exception as e:
+            self.error = str(e)
+        finally:
+            self._stopping = True
+            if created and aq.value:
+                try:
+                    at.AudioQueueDispose(aq, True)
+                except Exception:
+                    pass
+            self._cb_ref = None
+            allocated_bufs.clear()
+            with self._lock:
+                self._recording = False
+            self._done_ev.set()
+
+        if timed_out and on_auto_stop is not None:
+            try:
+                with self._data_lock:
+                    pcm = b"".join(self._chunks)
+                if pcm:
+                    on_auto_stop(_pcm_to_wav_bytes(pcm))
+            except Exception:
+                pass
+
+
+def _create_recorder():
+    if sys.platform == "darwin":
+        return CoreAudioQueueRecorder()
+    return WinMMRecorder()
+
+
 def run_mic_test(
     device_id: int = -1,
     duration_secs: float = 3.0,
     on_level: Optional[Callable[[float], None]] = None,
 ) -> Tuple[bool, float, str]:
-    rec = WinMMRecorder()
+    rec = _create_recorder()
     ok, err = rec.start(device_id=device_id, max_secs=duration_secs, on_level=on_level)
     if not ok:
         return False, 0.0, err
@@ -569,39 +1067,57 @@ def install_voice_pack(
 
     try:
         if need_bin:
-            lbl_bin = "Downloading whisper.cpp engine..." if is_en else "Скачивание движка whisper.cpp..."
-            if progress_cb:
-                progress_cb(2.0, lbl_bin)
-            zip_url = _resolve_whisper_win64_zip_url(ssl_ctx)
-            zip_path = os.path.join(bin_dir, "_whisper_bin.zip")
-            _download_with_progress(
-                zip_url,
-                zip_path,
-                ssl_ctx,
-                pct_start=2.0,
-                pct_end=25.0 if need_model else 95.0,
-                stage_label=lbl_bin,
-                progress_cb=progress_cb,
-            )
-            lbl_ext = "Extracting engine..." if is_en else "Распаковка движка..."
-            if progress_cb:
-                progress_cb(26.0 if need_model else 96.0, lbl_ext)
-            with zipfile.ZipFile(zip_path, "r") as zf:
-                for member in zf.infolist():
-                    if member.is_dir():
-                        continue
-                    base_name = os.path.basename(member.filename)
-                    if not base_name.lower().endswith((".exe", ".dll")):
-                        continue
-                    out_file = os.path.join(bin_dir, base_name)
-                    with zf.open(member) as src_f, open(out_file, "wb") as dst_f:
-                        dst_f.write(src_f.read())
-            try:
-                os.remove(zip_path)
-            except Exception:
-                pass
-            if find_whisper_cli_path() is None:
-                raise RuntimeError("whisper-cli.exe was not found in downloaded archive")
+            if sys.platform == "darwin":
+                brew_bin = (
+                    shutil.which("brew")
+                    or ("/opt/homebrew/bin/brew" if os.path.isfile("/opt/homebrew/bin/brew") else "")
+                    or ("/usr/local/bin/brew" if os.path.isfile("/usr/local/bin/brew") else "")
+                )
+                if brew_bin:
+                    lbl_bin = "Installing whisper-cpp via Homebrew..." if is_en else "Установка движка whisper-cpp через Homebrew..."
+                    if progress_cb:
+                        progress_cb(5.0, lbl_bin)
+                    subprocess.run([brew_bin, "install", "whisper-cpp"], capture_output=True, text=True, timeout=300)
+                if find_whisper_cli_path() is None:
+                    raise RuntimeError(
+                        "whisper-cli not found on macOS. Install Homebrew (brew.sh) and run: brew install whisper-cpp"
+                        if is_en
+                        else "Не найден whisper-cli на macOS. Установите Homebrew и выполните: brew install whisper-cpp"
+                    )
+            else:
+                lbl_bin = "Downloading whisper.cpp engine..." if is_en else "Скачивание движка whisper.cpp..."
+                if progress_cb:
+                    progress_cb(2.0, lbl_bin)
+                zip_url = _resolve_whisper_win64_zip_url(ssl_ctx)
+                zip_path = os.path.join(bin_dir, "_whisper_bin.zip")
+                _download_with_progress(
+                    zip_url,
+                    zip_path,
+                    ssl_ctx,
+                    pct_start=2.0,
+                    pct_end=25.0 if need_model else 95.0,
+                    stage_label=lbl_bin,
+                    progress_cb=progress_cb,
+                )
+                lbl_ext = "Extracting engine..." if is_en else "Распаковка движка..."
+                if progress_cb:
+                    progress_cb(26.0 if need_model else 96.0, lbl_ext)
+                with zipfile.ZipFile(zip_path, "r") as zf:
+                    for member in zf.infolist():
+                        if member.is_dir():
+                            continue
+                        base_name = os.path.basename(member.filename)
+                        if not base_name.lower().endswith((".exe", ".dll")):
+                            continue
+                        out_file = os.path.join(bin_dir, base_name)
+                        with zf.open(member) as src_f, open(out_file, "wb") as dst_f:
+                            dst_f.write(src_f.read())
+                try:
+                    os.remove(zip_path)
+                except Exception:
+                    pass
+                if find_whisper_cli_path() is None:
+                    raise RuntimeError("whisper-cli.exe was not found in downloaded archive")
 
         if need_model:
             lbl_mod = (
@@ -704,7 +1220,7 @@ class VoiceSessionManager:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._recorder = WinMMRecorder()
+        self._recorder = _create_recorder()
         self._transcribing = False
         self._seq = 0
         self._last_text = ""

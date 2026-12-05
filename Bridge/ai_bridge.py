@@ -1287,18 +1287,49 @@ def _open_windows_photo_picker(max_count: int = 6) -> List[str]:
     limit = max(1, min(6, int(max_count or 6)))
     if sys.platform == "darwin":
         try:
-            osa = (
-                'set chosenFiles to choose file of type {"public.image"} '
-                'with prompt "SulNet - Выберите изображение" with multiple selections allowed\n'
-                'set outPaths to ""\n'
-                'repeat with f in chosenFiles\n'
-                '    set outPaths to outPaths & (POSIX path of f) & linefeed\n'
-                'end repeat\n'
-                'return outPaths'
-            )
-            res = subprocess.run(["osascript", "-e", osa], capture_output=True, text=True, timeout=240)
-            if res.returncode == 0 and res.stdout:
-                return [p.strip() for p in res.stdout.splitlines() if p.strip() and os.path.isfile(p.strip())][:limit]
+            if limit <= 1:
+                pick_block = (
+                    'set chosenFile to choose file of type {"public.image"} '
+                    'with prompt "SulNet - Выберите изображение"\n'
+                    'set outPaths to (POSIX path of chosenFile) & linefeed'
+                )
+            else:
+                pick_block = (
+                    'set chosenFiles to choose file of type {"public.image"} '
+                    'with prompt "SulNet - Выберите изображение" with multiple selections allowed\n'
+                    'set outPaths to ""\n'
+                    'repeat with f in chosenFiles\n'
+                    '    set outPaths to outPaths & (POSIX path of f) & linefeed\n'
+                    'end repeat'
+                )
+
+            def _build_mac_osa(host_app: str) -> str:
+                indented = "\n".join(f"    {ln}" for ln in pick_block.splitlines())
+                prefix = (
+                    'set prevApp to ""\n'
+                    'try\n'
+                    '    set prevApp to (path to frontmost application as text)\n'
+                    'end try\n'
+                )
+                suffix = (
+                    'if prevApp is not "" then\n'
+                    '    try\n'
+                    '        tell application prevApp to activate\n'
+                    '    end try\n'
+                    'end if\n'
+                    'return outPaths'
+                )
+                if not host_app:
+                    return f"{prefix}activate\n{pick_block}\n{suffix}"
+                return f'{prefix}tell application "{host_app}"\n    activate\n{indented}\nend tell\n{suffix}'
+
+            for host in ("System Events", "Finder", ""):
+                res = subprocess.run(["osascript", "-e", _build_mac_osa(host)], capture_output=True, text=True, timeout=240)
+                if res.returncode == 0 and res.stdout:
+                    return [p.strip() for p in res.stdout.splitlines() if p.strip() and os.path.isfile(p.strip())][:limit]
+                err_txt = (res.stderr or "").strip()
+                if "-128" in err_txt or "cancel" in err_txt.lower():
+                    return []
         except Exception:
             pass
         return []
