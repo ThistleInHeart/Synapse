@@ -1,0 +1,178 @@
+name: Build Synapse for macOS
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'Bridge/**'
+      - '.github/workflows/build-macos.yml'
+
+jobs:
+  build-macos:
+    name: Build (${{ matrix.arch_label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            arch_label: AppleSilicon-arm64
+            artifact_name: Synapse-macOS-AppleSilicon
+            optional: false
+          - runner: macos-15-intel
+            arch_label: Intel-x86_64
+            artifact_name: Synapse-macOS-Intel
+            optional: true
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.optional }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Python 3.12 & Tkinter via Homebrew
+        run: |
+          brew update || true
+          brew install python@3.12 python-tk@3.12 whisper-cpp
+          PY312="$(brew --prefix python@3.12)/bin/python3.12"
+          echo "PY312=$PY312" >> "$GITHUB_ENV"
+
+      - name: Create venv & install dependencies
+        run: |
+          "$PY312" -m venv .venv_ci
+          .venv_ci/bin/python -m pip install --upgrade pip
+          .venv_ci/bin/python -m pip install -r Bridge/requirements.txt pyinstaller
+
+      - name: Run macOS smoke tests on Bridge
+        run: |
+          .venv_ci/bin/python -c "
+          import os, sys, ssl
+          import tkinter, customtkinter, PIL, urllib3, certifi
+          print('macOS TkVersion:', tkinter.TkVersion)
+          sys.path.insert(0, 'Bridge')
+          import localization_manager as lm_mod
+          import voice_manager as vm
+          import ai_bridge as ab
+          import launcher as ln
+          lm = lm_mod.LocalizationManager.get_instance()
+          assert 'ru' in lm.available_languages and 'en' in lm.available_languages
+          assert ab._create_ssl_context() is not None
+          assert ln._create_ssl_context() is not None
+          devs = vm.list_input_devices(is_en=True)
+          assert devs[0]['id'] == -1
+          print('macOS input devices:', len(devs))
+          assert vm.CoreAudioQueueRecorder is not None
+          cm = ab.ConnectionManager()
+          assert cm.timeout > 0
+          print('Live macOS smoke tests PASSED on', sys.platform)
+          "
+
+      - name: Build ai_bridge & Synapse.app
+        working-directory: Bridge
+        run: |
+          ../.venv_ci/bin/python -m PyInstaller --noconfirm --clean --onefile --console \
+            --collect-all certifi --hidden-import urllib3 --hidden-import voice_manager \
+            --name ai_bridge ai_bridge.py
+
+          # Use --onedir --windowed for macOS .app (avoids PyInstaller --onefile dual-process white-window bug on Sonoma/Sequoia)
+          ../.venv_ci/bin/python -m PyInstaller --noconfirm --clean --onedir --windowed \
+            --add-data "languages:languages" \
+            --collect-all customtkinter --collect-all certifi \
+            --hidden-import urllib3 --hidden-import ai_bridge --hidden-import voice_manager \
+            --name Synapse launcher.py
+
+      - name: Package macOS release folder & zip
+        run: |
+          OUT_DIR="release_macos/Synapse"
+          mkdir -p "$OUT_DIR/voice/bin" "$OUT_DIR/voice/models" release_macos_zip
+          cp -R Bridge/dist/Synapse.app "$OUT_DIR/Synapse.app"
+          cp Bridge/dist/ai_bridge "$OUT_DIR/ai_bridge"
+          chmod +x "$OUT_DIR/ai_bridge"
+          cp Bridge/dist/ai_bridge "$OUT_DIR/Synapse.app/Contents/MacOS/ai_bridge"
+          chmod +x "$OUT_DIR/Synapse.app/Contents/MacOS/ai_bridge"
+          cp Bridge/ai_bridge.py "$OUT_DIR/Synapse.app/Contents/MacOS/ai_bridge.py"
+          cp Bridge/voice_manager.py "$OUT_DIR/Synapse.app/Contents/MacOS/voice_manager.py"
+          cp -R Bridge/languages "$OUT_DIR/languages"
+          cp Bridge/ai_bridge.py "$OUT_DIR/ai_bridge.py"
+          cp Bridge/launcher.py "$OUT_DIR/launcher.py"
+          cp Bridge/localization_manager.py "$OUT_DIR/localization_manager.py"
+          cp Bridge/voice_manager.py "$OUT_DIR/voice_manager.py"
+
+          # Bundle whisper-cli + non-system dylibs cleanly with @loader_path
+          WHISPER_BIN="$(command -v whisper-cli || echo "$(brew --prefix whisper-cpp)/bin/whisper-cli")"
+          WHISPER_LIB="$(brew --prefix whisper-cpp)/lib"
+          BREW_LIB="$(brew --prefix)/lib"
+          cp "$WHISPER_BIN" "$OUT_DIR/voice/bin/whisper-cli"
+          chmod +x "$OUT_DIR/voice/bin/whisper-cli"
+          .venv_ci/bin/python - "$OUT_DIR/voice/bin/whisper-cli" "$OUT_DIR/voice/bin" "$WHISPER_LIB" "$BREW_LIB" << 'PY'
+          import os, re, shutil, subprocess, sys
+          cli_path, bin_dir, w_lib, b_lib = sys.argv[1:5]
+          visited = set()
+          queue = [cli_path]
+          while queue:
+              cur = queue.pop(0)
+              if cur in visited:
+                  continue
+              visited.add(cur)
+              out = subprocess.check_output(["otool", "-L", cur], text=True)
+              for line in out.splitlines()[1:]:
+                  dep = line.strip().split(" (", 1)[0]
+                  if not dep or dep.startswith("/System/") or dep.startswith("/usr/lib/"):
+                      continue
+                  base = os.path.basename(dep)
+                  if cur != cli_path and base == os.path.basename(cur):
+                      continue
+                  dst = os.path.join(bin_dir, base)
+                  if not os.path.exists(dst):
+                      src = None
+                      if dep.startswith("@"):
+                          for cand_dir in (w_lib, b_lib):
+                              cand = os.path.join(cand_dir, base)
+                              if os.path.isfile(cand):
+                                  src = os.path.realpath(cand)
+                                  break
+                      elif os.path.isfile(dep):
+                          src = os.path.realpath(dep)
+                      if src and os.path.isfile(src):
+                          shutil.copy2(src, dst)
+                          os.chmod(dst, 0o755)
+                          subprocess.run(["install_name_tool", "-id", f"@loader_path/{base}", dst], check=False)
+                          queue.append(dst)
+                  if os.path.exists(dst):
+                      subprocess.run(["install_name_tool", "-change", dep, f"@loader_path/{base}", cur], check=False)
+          subprocess.run(["install_name_tool", "-add_rpath", "@loader_path", cli_path], check=False)
+          for fn in os.listdir(bin_dir):
+              fp = os.path.join(bin_dir, fn)
+              if os.path.isfile(fp):
+                  subprocess.run(["codesign", "--force", "--sign", "-", fp], check=False)
+          PY
+
+          # Inject Microphone & AppleEvents TCC usage descriptions into Info.plist and re-sign bundle
+          PLIST="$OUT_DIR/Synapse.app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Delete :NSMicrophoneUsageDescription" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 'Synapse uses the microphone for optional push-to-talk voice input in The Sims 4.'" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Delete :NSAppleEventsUsageDescription" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :NSAppleEventsUsageDescription string 'Synapse uses Apple Events to launch Bridge Terminal and open the Finder image picker.'" "$PLIST"
+
+          xattr -cr "$OUT_DIR" || true
+          codesign --force --deep --sign - "$OUT_DIR/Synapse.app" || true
+
+          # Package with native macOS ditto to preserve Unix +x permissions and .app symlinks
+          ditto -c -k --sequesterRsrc --keepParent "$OUT_DIR" "release_macos_zip/${{ matrix.artifact_name }}.zip"
+
+      - name: Verify built app binary, Info.plist & voice CLI
+        run: |
+          test -d "release_macos/Synapse/Synapse.app"
+          test -x "release_macos/Synapse/Synapse.app/Contents/MacOS/Synapse"
+          test -x "release_macos/Synapse/ai_bridge"
+          test -x "release_macos/Synapse/voice/bin/whisper-cli"
+          "release_macos/Synapse/voice/bin/whisper-cli" --help >/dev/null
+          /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "release_macos/Synapse/Synapse.app/Contents/Info.plist"
+          test -f "release_macos_zip/${{ matrix.artifact_name }}.zip"
+          echo "Packaged macOS app, whisper-cli, Info.plist & zip verified!"
+
+      - name: Upload macOS build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: release_macos_zip/${{ matrix.artifact_name }}.zip
+          retention-days: 90
